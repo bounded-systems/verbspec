@@ -141,6 +141,30 @@ export class CliExitError extends Error {
  */
 export const verbToken = (id: string): string => id.replace(/\s+/g, "_");
 
+/**
+ * Throw if two registry entries project to the same {@link verbToken} — e.g.
+ * `plan session` and `plan_session`, or one verb listed under two keys. Tool
+ * names, OpenRPC method names and OpenAPI operationIds must be unique, so
+ * {@link toMcpToolset}, {@link toOpenRpcDocument} and {@link toOpenApiPaths}
+ * call this. The dispatchers do not check the whole registry on every request:
+ * a server that builds none of those documents should call this once at startup.
+ */
+export function assertUniqueTokens(reg: Record<string, ProjectableVerb>): void {
+  const seen = new Map<string, string>();
+  for (const [key, v] of Object.entries(reg)) {
+    const token = verbToken(v.id);
+    const entry = `'${v.id}' (key '${key}')`;
+    const prev = seen.get(token);
+    if (prev !== undefined) {
+      throw new Error(
+        `invalid registry: ${prev} and ${entry} both project to the name '${token}'. ` +
+          "Projected names must be unique; rename or drop one.",
+      );
+    }
+    seen.set(token, entry);
+  }
+}
+
 /** The verb's input schema as a JSON Schema. Zod verbs convert via
  *  `z.toJSONSchema`; a {@link JsonSchemaVerbSpec} supplies it directly. */
 export const toInputJsonSchema = (v: ProjectableVerb): JsonSchema =>
@@ -187,17 +211,21 @@ export const toOpenApiOperation = (v: ProjectableVerb): JsonSchema => ({
 });
 
 /** Project a whole registry to an OpenAPI `paths` object (ids → `/a/b` paths). */
-export const toOpenApiPaths = (reg: Record<string, ProjectableVerb>): JsonSchema =>
-  Object.fromEntries(
+export const toOpenApiPaths = (reg: Record<string, ProjectableVerb>): JsonSchema => {
+  assertUniqueTokens(reg);
+  return Object.fromEntries(
     Object.values(reg).map((v) => [
       `/${v.id.split(" ").join("/")}`,
       { post: toOpenApiOperation(v) },
     ]),
   );
+};
 
 /** Project a whole registry to an MCP toolset. */
-export const toMcpToolset = (reg: Record<string, ProjectableVerb>): McpTool[] =>
-  Object.values(reg).map(toMcpTool);
+export const toMcpToolset = (reg: Record<string, ProjectableVerb>): McpTool[] => {
+  assertUniqueTokens(reg);
+  return Object.values(reg).map(toMcpTool);
+};
 
 // ── OpenRPC projection (the JSON-RPC analogue of OpenAPI) ─────────────────────
 //
@@ -239,11 +267,14 @@ export const toOpenRpcMethod = (v: ProjectableVerb): JsonSchema => ({
 export const toOpenRpcDocument = (
   reg: Record<string, ProjectableVerb>,
   info: { title: string; version: string } = { title: "verbspec", version: "0.0.0" },
-): JsonSchema => ({
-  openrpc: "1.3.2",
-  info,
-  methods: Object.values(reg).map(toOpenRpcMethod),
-});
+): JsonSchema => {
+  assertUniqueTokens(reg);
+  return {
+    openrpc: "1.3.2",
+    info,
+    methods: Object.values(reg).map(toOpenRpcMethod),
+  };
+};
 
 // ── JSON-RPC / NDJSON projection (the daemon transport) ───────────────────────
 //
@@ -280,9 +311,16 @@ const err = (id: JsonRpcId, code: number, message: string, data?: unknown): Json
   ...(data === undefined ? { error: { code, message } } : { error: { code, message, data } }),
 });
 
-/** Resolve a JSON-RPC method name (verb token) back to its registry entry. */
-const resolveByToken = (reg: Registry, method: string): AnyVerbSpec | undefined =>
-  reg[method] ?? Object.values(reg).find((v) => verbToken(v.id) === method);
+/**
+ * Resolve a JSON-RPC method name back to its verb: an exact registry key wins,
+ * else every distinct verb with that token. More than one means the name is
+ * ambiguous, and the caller must not pick.
+ */
+const resolveByToken = (reg: Registry, method: string): AnyVerbSpec[] => {
+  const exact = reg[method];
+  if (exact) return [exact];
+  return [...new Set(Object.values(reg).filter((v) => verbToken(v.id) === method))];
+};
 
 /**
  * Handle a single JSON-RPC request against the registry. Never throws: a verb
@@ -292,7 +330,8 @@ const resolveByToken = (reg: Registry, method: string): AnyVerbSpec | undefined 
 export async function handleJsonRpc(reg: Registry, req: JsonRpcRequest): Promise<JsonRpcResponse> {
   const id = req.id ?? null;
   if (typeof req?.method !== "string") return err(id, RPC.invalidRequest, "missing method");
-  const v = resolveByToken(reg, req.method);
+  const [v, clash] = resolveByToken(reg, req.method);
+  if (clash) return err(id, RPC.internal, `ambiguous method: ${req.method} names more than one verb`);
   if (!v) return err(id, RPC.methodNotFound, `unknown method: ${req.method}`);
   const parsed = v.input.safeParse(req.params ?? {});
   if (!parsed.success) return err(id, RPC.invalidParams, "invalid params", parsed.error.issues);
