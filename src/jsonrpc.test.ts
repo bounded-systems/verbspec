@@ -107,6 +107,65 @@ describe("JSON-RPC / NDJSON projection", () => {
     expect((r as { error: { data: unknown[] } }).error.data).toBeArray();
   });
 
+  describe("params the input does not declare", () => {
+    const call = async (input: z.ZodType, params: unknown) => {
+      let got: unknown;
+      const verb = defineVerb({
+        id: "v",
+        summary: "v",
+        actor: "keeper",
+        input,
+        output: z.object({}),
+        run: (i) => {
+          got = i;
+          return {};
+        },
+      });
+      const res = await handleJsonRpc({ v: verb }, { id: 1, method: "v", params });
+      return { got, error: (res as { error?: { code: number; data: any[] } }).error };
+    };
+    const a = z.object({ a: z.string() });
+
+    test("are rejected before the verb runs, exactly as z.strictObject rejects them", async () => {
+      const params = { a: "x", typo: 1, toString: 2 };
+      const plain = await call(a, params);
+      expect(plain.got).toBeUndefined();
+      expect(plain.error).toMatchObject({
+        code: -32602,
+        data: [{ code: "unrecognized_keys", keys: ["typo", "toString"] }],
+      });
+      expect(plain.error).toEqual((await call(z.strictObject({ a: z.string() }), params)).error!);
+    });
+
+    test("are reported beside the other issues, so a typo'd name shows both halves", async () => {
+      const { error: e } = await call(a, { aa: "x" });
+      expect(e?.data.map((i) => i.code)).toEqual(["invalid_type", "unrecognized_keys"]);
+    });
+
+    test("are rejected through wrappers around the object", async () => {
+      for (const input of [a.default({ a: "d" }), a.optional(), a.transform((v) => v), a.refine(() => true)]) {
+        expect((await call(input, { a: "x", typo: 1 })).error?.code).toBe(-32602);
+        expect((await call(input, { a: "x" })).got).toEqual({ a: "x" });
+      }
+    });
+
+    test("reach the verb when the input is deliberately open", async () => {
+      const params = { a: "x", extra: 1 };
+      for (const input of [z.looseObject({ a: z.string() }), a.catchall(z.number()), z.any()]) {
+        expect((await call(input, params)).got).toEqual(params);
+      }
+      expect((await call(z.record(z.string(), z.number()), { n: 1 })).got).toEqual({ n: 1 });
+    });
+
+    test("do not cost inputs that have no single object or no JSON Schema", async () => {
+      const b = z.object({ b: z.string() });
+      expect((await call(z.union([a, b]), { b: "x" })).got).toEqual({ b: "x" });
+      expect((await call(z.intersection(a, b), { a: "x", b: "y" })).got).toEqual({ a: "x", b: "y" });
+      const dated = z.object({ at: z.date().optional(), a: z.string() });
+      expect((await call(dated, { a: "x" })).got).toEqual({ a: "x" });
+    });
+  });
+
   test("a throwing verb maps to a -32603 internal error", async () => {
     const r = await handleJsonRpc(reg, { id: 5, method: "boom", params: {} });
     expect(error(r)).toMatchObject({ code: -32603, message: "kaboom" });

@@ -249,8 +249,9 @@ export const toOpenRpcDocument = (
 //
 // A line-delimited JSON-RPC 2.0 surface over the same registry: read a request
 // `{ method, params }`, resolve the verb (by its token), validate `params`
-// against the verb's Zod input (the single source of validation, exactly as the
-// CLI's `parseArgs` does), `run`, and answer `{ result }` / `{ error }`. The
+// against the verb's Zod input (the single source of validation, as in the CLI's
+// `parseArgs`; and as there, a param the input does not declare is an error, not
+// dropped), `run`, and answer `{ result }` / `{ error }`. The
 // daemon protocol becomes one more projection — its client types derive from
 // the same `output` schema, so there is no drift between server and client.
 
@@ -285,6 +286,25 @@ const resolveByToken = (reg: Registry, method: string): AnyVerbSpec | undefined 
   reg[method] ?? Object.values(reg).find((v) => verbToken(v.id) === method);
 
 /**
+ * The top-level params a plain `z.object` input would silently strip. Reads the
+ * Zod object itself, through wrappers such as `.default()` and `.transform()`,
+ * rather than its JSON Schema: that conversion throws on inputs dispatch accepts
+ * (a `z.date()` field), and a union has no single property list. Returns none
+ * where Zod already decides — a loose, strict or catchall object — and for any
+ * input that is not an object at the top level.
+ */
+const strippedParams = (input: ZodType, params: unknown): string[] => {
+  if (typeof params !== "object" || params === null || Array.isArray(params)) return [];
+  type Def = { type: string; shape?: object; catchall?: unknown; innerType?: Node; in?: Node };
+  type Node = { _zod?: { def: Def } };
+  let def = (input as Node)._zod?.def;
+  while (def && def.type !== "object") def = (def.innerType ?? def.in)?._zod?.def;
+  if (!def?.shape || def.catchall) return [];
+  const { shape } = def;
+  return Object.keys(params).filter((k) => !Object.hasOwn(shape, k));
+};
+
+/**
  * Handle a single JSON-RPC request against the registry. Never throws: a verb
  * that throws maps to an internal error (a `CliExitError` carries no transport
  * meaning here — the daemon reports it as a normal failure with its message).
@@ -294,8 +314,19 @@ export async function handleJsonRpc(reg: Registry, req: JsonRpcRequest): Promise
   if (typeof req?.method !== "string") return err(id, RPC.invalidRequest, "missing method");
   const v = resolveByToken(reg, req.method);
   if (!v) return err(id, RPC.methodNotFound, `unknown method: ${req.method}`);
-  const parsed = v.input.safeParse(req.params ?? {});
-  if (!parsed.success) return err(id, RPC.invalidParams, "invalid params", parsed.error.issues);
+  const params = req.params ?? {};
+  const parsed = v.input.safeParse(params);
+  const keys = strippedParams(v.input, params);
+  if (!parsed.success || keys.length) {
+    const issues: unknown[] = parsed.success ? [] : [...parsed.error.issues];
+    // The issue `z.strictObject` itself reports, so clients see one shape.
+    if (keys.length) {
+      const names = keys.map((k) => JSON.stringify(k)).join(", ");
+      const message = `Unrecognized key${keys.length > 1 ? "s" : ""}: ${names}`;
+      issues.push({ code: "unrecognized_keys", keys, path: [], message });
+    }
+    return err(id, RPC.invalidParams, "invalid params", issues);
+  }
   try {
     const result = await v.run(parsed.data, v.deps?.());
     return { jsonrpc: "2.0", id, result };
