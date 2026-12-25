@@ -20,7 +20,8 @@ VerbSpec (Zod — canonical, runtime + static)
 ## Install
 
 ```sh
-npm install @bounded-systems/verbspec zod
+npx jsr add @bounded-systems/verbspec
+npm install zod
 ```
 
 `zod` is a peer dependency (`^3.25 || ^4`).
