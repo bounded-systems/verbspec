@@ -2,9 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 
 import {
+  assertUniqueTokens,
   defineVerb,
   dispatchNdjson,
   handleJsonRpc,
+  toMcpToolset,
+  toOpenApiPaths,
   toOpenRpcDocument,
   toOpenRpcMethod,
   type JsonRpcResponse,
@@ -73,6 +76,57 @@ describe("OpenRPC projection", () => {
       "plan_session",
       "boom",
     ]);
+  });
+});
+
+describe("clashing surface names", () => {
+  const mk = (id: string) =>
+    defineVerb({
+      id,
+      summary: id,
+      actor: "planner",
+      input: z.object({}),
+      output: z.object({ ran: z.string() }),
+      run: () => ({ ran: id }),
+    });
+  const both = { "plan session": mk("plan session"), plan_session: mk("plan_session") };
+
+  test("every whole-registry projection rejects two verbs with one name", () => {
+    const message =
+      "invalid registry: 'plan session' (key 'plan session') and 'plan_session' (key 'plan_session') " +
+      "both project to the name 'plan_session'";
+    expect(() => toMcpToolset(both)).toThrow(message);
+    expect(() => toOpenRpcDocument(both)).toThrow(message);
+    expect(() => toOpenApiPaths(both)).toThrow(message);
+    expect(() => assertUniqueTokens(both)).toThrow(message);
+  });
+
+  test("one verb under two keys is a clash too, and the message names both keys", () => {
+    const v = mk("plan");
+    expect(() => toMcpToolset({ plan: v, p: v })).toThrow("'plan' (key 'plan') and 'plan' (key 'p')");
+  });
+
+  test("a registry with distinct names passes", () => {
+    expect(() => assertUniqueTokens(reg)).not.toThrow();
+  });
+
+  test("an ambiguous method runs neither verb", async () => {
+    const r = await handleJsonRpc(
+      { "a b_c": mk("a b_c"), "a_b c": mk("a_b c") },
+      { id: 1, method: "a_b_c" },
+    );
+    expect(r).toMatchObject({ id: 1, error: { code: -32603 } });
+    expect((r as { error: { message: string } }).error.message).toContain("ambiguous method: a_b_c");
+  });
+
+  test("an exact key, or one verb under two keys, still dispatches", async () => {
+    expect(await handleJsonRpc(both, { id: 1, method: "plan_session" })).toMatchObject({
+      result: { ran: "plan_session" },
+    });
+    const v = mk("plan it");
+    expect(await handleJsonRpc({ x: v, y: v }, { id: 2, method: "plan_it" })).toMatchObject({
+      result: { ran: "plan it" },
+    });
   });
 });
 
