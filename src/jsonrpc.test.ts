@@ -130,4 +130,56 @@ describe("JSON-RPC / NDJSON projection", () => {
     expect(r.id).toBeNull();
     expect(error(r).code).toBe(-32700);
   });
+
+  describe("answers instead of throwing", () => {
+    const mk = (input: z.ZodType, run: (i: any) => unknown = () => ({ ran: true })) => ({
+      v: defineVerb({ id: "v", summary: "v", actor: "keeper", input, output: z.any(), run }),
+    });
+    const send = async (r: Registry, params?: unknown) =>
+      JSON.parse(await dispatchNdjson(r, JSON.stringify({ id: 9, method: "v", params }))) as JsonRpcResponse;
+
+    test("a method named after an inherited object member is unknown", async () => {
+      for (const method of ["toString", "constructor", "__proto__", "valueOf"]) {
+        const r = await handleJsonRpc(reg, { id: 9, method });
+        expect(error(r)).toMatchObject({ code: -32601, message: `unknown method: ${method}` });
+      }
+    });
+
+    test("a verb that really is called toString still runs", async () => {
+      const own = { toString: { ...mk(z.object({})).v, id: "toString" } } as unknown as Registry;
+      expect(ok(await handleJsonRpc(own, { id: 9, method: "toString" }))).toEqual({ ran: true });
+    });
+
+    test("an async refinement is awaited, and decides", async () => {
+      const r = mk(z.object({ n: z.number() }).refine(async ({ n }) => n > 0));
+      expect(ok(await send(r, { n: 1 }))).toEqual({ ran: true });
+      expect(error(await send(r, { n: 0 })).code).toBe(-32602);
+    });
+
+    test("an input schema that throws is a -32603", async () => {
+      const r = mk(
+        z.object({}).refine(() => {
+          throw new Error("schema blew up");
+        }),
+      );
+      expect(error(await send(r))).toMatchObject({ code: -32603, message: "schema blew up" });
+    });
+
+    test("a result JSON cannot carry is a -32603 with the request's id", async () => {
+      const cycle: Record<string, unknown> = {};
+      cycle.self = cycle;
+      for (const result of [{ big: 1n }, cycle]) {
+        const r = await send(mk(z.object({}), () => result));
+        expect(r.id).toBe(9);
+        expect(error(r).code).toBe(-32603);
+        expect(error(r).message).toStartWith("result is not JSON-serializable");
+      }
+    });
+
+    test("bad params stay a -32602 when the issue itself holds a BigInt", async () => {
+      const r = await send(mk(z.object({ n: z.coerce.bigint().min(5n) })), { n: 1 });
+      expect(r.id).toBe(9);
+      expect(error(r)).toEqual({ code: -32602, message: "invalid params" });
+    });
+  });
 });

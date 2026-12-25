@@ -280,23 +280,27 @@ const err = (id: JsonRpcId, code: number, message: string, data?: unknown): Json
   ...(data === undefined ? { error: { code, message } } : { error: { code, message, data } }),
 });
 
-/** Resolve a JSON-RPC method name (verb token) back to its registry entry. */
+/** Resolve a JSON-RPC method name (verb token) back to its registry entry. Own
+ *  keys only: `reg["toString"]` is a function every object inherits, not a verb. */
 const resolveByToken = (reg: Registry, method: string): AnyVerbSpec | undefined =>
-  reg[method] ?? Object.values(reg).find((v) => verbToken(v.id) === method);
+  (Object.hasOwn(reg, method) ? reg[method] : undefined) ??
+  Object.values(reg).find((v) => verbToken(v.id) === method);
 
 /**
- * Handle a single JSON-RPC request against the registry. Never throws: a verb
- * that throws maps to an internal error (a `CliExitError` carries no transport
- * meaning here — the daemon reports it as a normal failure with its message).
+ * Handle a single JSON-RPC request against the registry. Never throws: a verb or
+ * input schema that throws maps to an internal error (a `CliExitError` carries no
+ * transport meaning here — the daemon reports it as a normal failure with its
+ * message).
  */
 export async function handleJsonRpc(reg: Registry, req: JsonRpcRequest): Promise<JsonRpcResponse> {
   const id = req.id ?? null;
   if (typeof req?.method !== "string") return err(id, RPC.invalidRequest, "missing method");
   const v = resolveByToken(reg, req.method);
   if (!v) return err(id, RPC.methodNotFound, `unknown method: ${req.method}`);
-  const parsed = v.input.safeParse(req.params ?? {});
-  if (!parsed.success) return err(id, RPC.invalidParams, "invalid params", parsed.error.issues);
   try {
+    // Async, because an input may carry async refinements; sync `safeParse` throws on those.
+    const parsed = await v.input.safeParseAsync(req.params ?? {});
+    if (!parsed.success) return err(id, RPC.invalidParams, "invalid params", parsed.error.issues);
     const result = await v.run(parsed.data, v.deps?.());
     return { jsonrpc: "2.0", id, result };
   } catch (e) {
@@ -307,7 +311,8 @@ export async function handleJsonRpc(reg: Registry, req: JsonRpcRequest): Promise
 /**
  * Drive one NDJSON line: parse → handle → serialize to a single response line
  * (no trailing newline). A malformed line is a JSON-RPC parse error with a null
- * id. This is the whole daemon read-loop body: `for await (line) write(await
+ * id, and a result JSON cannot carry (a BigInt, a cycle) is an internal error.
+ * This is the whole daemon read-loop body: `for await (line) write(await
  * dispatchNdjson(reg, line) + "\n")`.
  */
 export async function dispatchNdjson(reg: Registry, line: string): Promise<string> {
@@ -317,7 +322,17 @@ export async function dispatchNdjson(reg: Registry, line: string): Promise<strin
   } catch {
     return JSON.stringify(err(null, RPC.parse, "parse error"));
   }
-  return JSON.stringify(await handleJsonRpc(reg, req));
+  const res = await handleJsonRpc(reg, req);
+  try {
+    return JSON.stringify(res);
+  } catch (e) {
+    // An error keeps its code and loses only its `data` (a Zod issue can hold a BigInt bound).
+    return JSON.stringify(
+      "error" in res
+        ? err(res.id, res.error.code, res.error.message)
+        : err(res.id, RPC.internal, `result is not JSON-serializable: ${String(e)}`),
+    );
+  }
 }
 
 // ── CLI projection: help + argv parser ───────────────────────────────────────
