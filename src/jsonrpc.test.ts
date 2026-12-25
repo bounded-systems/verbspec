@@ -7,6 +7,7 @@ import {
   handleJsonRpc,
   toOpenRpcDocument,
   toOpenRpcMethod,
+  type JsonRpcRequest,
   type JsonRpcResponse,
   type Registry,
 } from "./index.ts";
@@ -118,7 +119,7 @@ describe("JSON-RPC / NDJSON projection", () => {
       JSON.stringify({ id: 6, method: "sign", params: { payload: "z" } }),
     );
     expect(line).not.toContain("\n");
-    expect(JSON.parse(line)).toMatchObject({
+    expect(JSON.parse(line!)).toMatchObject({
       jsonrpc: "2.0",
       id: 6,
       result: { signature: "sig:z" },
@@ -126,8 +127,61 @@ describe("JSON-RPC / NDJSON projection", () => {
   });
 
   test("a malformed line is a -32700 parse error with a null id", async () => {
-    const r = JSON.parse(await dispatchNdjson(reg, "{not json")) as JsonRpcResponse;
+    const r = JSON.parse((await dispatchNdjson(reg, "{not json"))!) as JsonRpcResponse;
     expect(r.id).toBeNull();
     expect(error(r).code).toBe(-32700);
+  });
+
+  test("a null line is a -32600 invalid request, not a crash", async () => {
+    const r = JSON.parse((await dispatchNdjson(reg, "null"))!) as JsonRpcResponse;
+    expect(r.id).toBeNull();
+    expect(error(r).code).toBe(-32600);
+  });
+
+  test("handleJsonRpc itself answers null with -32600 instead of throwing", async () => {
+    const r = await handleJsonRpc(reg, null as unknown as JsonRpcRequest);
+    expect(r.id).toBeNull();
+    expect(error(r).code).toBe(-32600);
+  });
+
+  test("a notification runs the verb and is not answered", async () => {
+    let runs = 0;
+    const note = defineVerb({
+      id: "note",
+      summary: "record a note",
+      actor: "keeper",
+      input: z.object({}),
+      output: z.object({}),
+      run: () => {
+        runs++;
+        return {};
+      },
+    });
+    const out = await dispatchNdjson({ note }, '{"jsonrpc":"2.0","method":"note"}');
+    expect(runs).toBe(1);
+    expect(out).toBeNull();
+  });
+
+  test("a notification that fails is not answered either", async () => {
+    for (const line of [
+      '{"jsonrpc":"2.0","method":"boom"}',
+      '{"jsonrpc":"2.0","method":"nope"}',
+      '{"jsonrpc":"2.0","method":"sign","params":{"payload":123}}',
+    ]) {
+      expect(await dispatchNdjson(reg, line)).toBeNull();
+    }
+  });
+
+  test("an explicit null id is a call, so it is answered", async () => {
+    const out = await dispatchNdjson(reg, '{"id":null,"method":"sign","params":{"payload":"n"}}');
+    expect(JSON.parse(out!)).toMatchObject({ id: null, result: { signature: "sig:n" } });
+  });
+
+  test("a value with no id and no method is an invalid request, so it is answered", async () => {
+    for (const line of ["{}", '{"method":1}', "[]", "5"]) {
+      const r = JSON.parse((await dispatchNdjson(reg, line))!) as JsonRpcResponse;
+      expect(r.id).toBeNull();
+      expect(error(r).code).toBe(-32600);
+    }
   });
 });

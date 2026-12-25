@@ -287,10 +287,14 @@ const resolveByToken = (reg: Registry, method: string): AnyVerbSpec | undefined 
 /**
  * Handle a single JSON-RPC request against the registry. Never throws: a verb
  * that throws maps to an internal error (a `CliExitError` carries no transport
- * meaning here — the daemon reports it as a normal failure with its message).
+ * meaning here — the daemon reports it as a normal failure with its message),
+ * and a value that is not a request at all (`null`, a number, an array) is an
+ * invalid request. Always returns a response, even for a notification: a
+ * transport calling this directly must drop that one (see {@link dispatchNdjson}).
  */
 export async function handleJsonRpc(reg: Registry, req: JsonRpcRequest): Promise<JsonRpcResponse> {
-  const id = req.id ?? null;
+  // `req` is whatever a peer sent; the type is a claim, not a check.
+  const id = req?.id ?? null;
   if (typeof req?.method !== "string") return err(id, RPC.invalidRequest, "missing method");
   const v = resolveByToken(reg, req.method);
   if (!v) return err(id, RPC.methodNotFound, `unknown method: ${req.method}`);
@@ -305,19 +309,33 @@ export async function handleJsonRpc(reg: Registry, req: JsonRpcRequest): Promise
 }
 
 /**
+ * A JSON-RPC 2.0 notification: a request with no `id` member. `"id": null` is
+ * still a call, and a value with no method is an invalid request, not a
+ * notification — both are answered.
+ */
+const isNotification = (req: JsonRpcRequest): boolean =>
+  typeof req?.method === "string" && !Object.hasOwn(req, "id");
+
+/**
  * Drive one NDJSON line: parse → handle → serialize to a single response line
  * (no trailing newline). A malformed line is a JSON-RPC parse error with a null
- * id. This is the whole daemon read-loop body: `for await (line) write(await
- * dispatchNdjson(reg, line) + "\n")`.
+ * id. A notification is run and returns `null`: JSON-RPC 2.0 forbids answering
+ * it, even with an error. This is the whole daemon read-loop body:
+ *
+ *     for await (const line of lines) {
+ *       const out = await dispatchNdjson(reg, line);
+ *       if (out !== null) write(out + "\n");
+ *     }
  */
-export async function dispatchNdjson(reg: Registry, line: string): Promise<string> {
+export async function dispatchNdjson(reg: Registry, line: string): Promise<string | null> {
   let req: JsonRpcRequest;
   try {
     req = JSON.parse(line) as JsonRpcRequest;
   } catch {
     return JSON.stringify(err(null, RPC.parse, "parse error"));
   }
-  return JSON.stringify(await handleJsonRpc(reg, req));
+  const res = await handleJsonRpc(reg, req);
+  return isNotification(req) ? null : JSON.stringify(res);
 }
 
 // ── CLI projection: help + argv parser ───────────────────────────────────────
