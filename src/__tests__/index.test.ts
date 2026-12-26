@@ -401,6 +401,22 @@ describe("parseArgs boolean negation", () => {
     expect(() => parseArgs(negVerb, ["--nope"])).toThrow(/--no-changedOnly/);
   });
 
+  test("--<field> before a positional leaves the positional alone", () => {
+    expect(parseArgs(negPos, ["--loud", "alice"])).toEqual({ name: "alice", loud: true });
+    expect(parseArgs(negPos, ["alice", "--loud"])).toEqual({ name: "alice", loud: true });
+  });
+
+  test("an extra token after a boolean flag is an unexpected positional", () => {
+    expect(() => parseArgs(negVerb, ["--dryRun", "everything"])).toThrow(/unexpected positional/);
+  });
+
+  // The word is still handed to the schema, which decides: `--loud false` never
+  // turns into `loud: true` with a stray "false" beside it.
+  test("a boolean word after the flag is still its value", () => {
+    expect(() => parseArgs(negPos, ["alice", "--loud", "false"])).toThrow(/expected boolean/);
+    expect(() => parseArgs(negPos, ["alice", "--loud=false"])).toThrow(/expected boolean/);
+  });
+
   test("a negation reaches the same field through dispatch", async () => {
     const out = await dispatch({ "neg-probe": negVerb }, ["neg-probe", "--no-changedOnly"]);
     expect(out).toMatchObject({ kind: "ok", input: { changedOnly: false } });
