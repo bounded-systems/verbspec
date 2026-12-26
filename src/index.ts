@@ -281,22 +281,32 @@ const err = (id: JsonRpcId, code: number, message: string, data?: unknown): Json
 });
 
 /** Resolve a JSON-RPC method name (verb token) back to its registry entry. */
+// Own keys only: a method named after an `Object.prototype` member (`toString`,
+// `__proto__`) is an unknown method, not an inherited non-verb.
 const resolveByToken = (reg: Registry, method: string): AnyVerbSpec | undefined =>
-  reg[method] ?? Object.values(reg).find((v) => verbToken(v.id) === method);
+  (Object.hasOwn(reg, method) ? reg[method] : undefined) ??
+  Object.values(reg).find((v) => verbToken(v.id) === method);
+
+/** A parsed line can be any JSON value; only a plain object is a request. */
+const isRequestObject = (x: unknown): x is JsonRpcRequest =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
 
 /**
- * Handle a single JSON-RPC request against the registry. Never throws: a verb
- * that throws maps to an internal error (a `CliExitError` carries no transport
- * meaning here — the daemon reports it as a normal failure with its message).
+ * Handle a single JSON-RPC request against the registry. Never rejects: bad
+ * input gets a JSON-RPC error answer, and a verb that throws maps to an internal
+ * error (a `CliExitError` carries no transport meaning here — the daemon reports
+ * it as a normal failure with its message).
  */
 export async function handleJsonRpc(reg: Registry, req: JsonRpcRequest): Promise<JsonRpcResponse> {
-  const id = req.id ?? null;
-  if (typeof req?.method !== "string") return err(id, RPC.invalidRequest, "missing method");
-  const v = resolveByToken(reg, req.method);
-  if (!v) return err(id, RPC.methodNotFound, `unknown method: ${req.method}`);
-  const parsed = v.input.safeParse(req.params ?? {});
-  if (!parsed.success) return err(id, RPC.invalidParams, "invalid params", parsed.error.issues);
+  if (!isRequestObject(req)) return err(null, RPC.invalidRequest, "request must be an object");
+  let id: JsonRpcId = null;
   try {
+    id = req.id ?? null;
+    if (typeof req.method !== "string") return err(id, RPC.invalidRequest, "missing method");
+    const v = resolveByToken(reg, req.method);
+    if (!v) return err(id, RPC.methodNotFound, `unknown method: ${req.method}`);
+    const parsed = v.input.safeParse(req.params ?? {});
+    if (!parsed.success) return err(id, RPC.invalidParams, "invalid params", parsed.error.issues);
     const result = await v.run(parsed.data, v.deps?.());
     return { jsonrpc: "2.0", id, result };
   } catch (e) {
@@ -307,8 +317,8 @@ export async function handleJsonRpc(reg: Registry, req: JsonRpcRequest): Promise
 /**
  * Drive one NDJSON line: parse → handle → serialize to a single response line
  * (no trailing newline). A malformed line is a JSON-RPC parse error with a null
- * id. This is the whole daemon read-loop body: `for await (line) write(await
- * dispatchNdjson(reg, line) + "\n")`.
+ * id. Never rejects, so this is the whole daemon read-loop body: `for await
+ * (line) write(await dispatchNdjson(reg, line) + "\n")`.
  */
 export async function dispatchNdjson(reg: Registry, line: string): Promise<string> {
   let req: JsonRpcRequest;
@@ -317,7 +327,13 @@ export async function dispatchNdjson(reg: Registry, line: string): Promise<strin
   } catch {
     return JSON.stringify(err(null, RPC.parse, "parse error"));
   }
-  return JSON.stringify(await handleJsonRpc(reg, req));
+  const res = await handleJsonRpc(reg, req);
+  try {
+    return JSON.stringify(res);
+  } catch (e) {
+    // A verb result that cannot serialize (a BigInt, a cycle) is an internal error.
+    return JSON.stringify(err(res.id, RPC.internal, e instanceof Error ? e.message : String(e)));
+  }
 }
 
 // ── CLI projection: help + argv parser ───────────────────────────────────────
@@ -631,7 +647,7 @@ const resolveCliVerb = (
 ): { verb: AnyVerbSpec; id: string; rest: readonly string[] } | undefined => {
   for (let end = argv.length; end > 0; end--) {
     const id = argv.slice(0, end).join(" ");
-    const verb = reg[id];
+    const verb = Object.hasOwn(reg, id) ? reg[id] : undefined;
     if (verb) return { verb, id, rest: argv.slice(end) };
   }
   return undefined;
