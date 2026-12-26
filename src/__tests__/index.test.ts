@@ -46,6 +46,16 @@ describe("parseArgs array flags", () => {
     expect(allow(["--allow=a", "--allow=b,c"])).toEqual(["a", "b", "c"]);
   });
 
+  test("a bare array flag is a missing value, not an empty list", () => {
+    expect(() => allow(["--allow"])).toThrow(/--allow needs a value/);
+    expect(() => allow(["--allow", "a", "--allow"])).toThrow(/--allow needs a value/);
+    expect(() => allow(["--allow", "--name", "x"])).toThrow(/--allow needs a value/);
+  });
+
+  test("--k= is still the empty list", () => {
+    expect(allow(["--allow="])).toEqual([]);
+  });
+
   test("empty when the flag is absent (schema default)", () => {
     expect(allow([])).toEqual([]);
   });
