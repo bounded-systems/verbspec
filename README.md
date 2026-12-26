@@ -113,6 +113,9 @@ input: z.object({ changedOnly: z.boolean().default(true) }),
   only one of the two things.
 - **It takes no value and consumes no token.** `--no-loud=false` is rejected, and
   `myverb --no-loud alice` reads `alice` as a positional, not as the flag's value.
+- **A bare `--loud` leaves the next argument alone.** `myverb --loud alice` reads
+  `alice` as a positional. Only a boolean word (`true`, `false`, `yes`, `no`, `on`,
+  `off`, `1`, `0`, ...) after the flag is taken as its value and goes to the schema.
 - **Booleans stay scalar.** `--loud --no-loud` is last-wins, the same rule every
   other scalar flag follows.
 - **Both defaults get one.** `--no-` is generated for every boolean, not only the
