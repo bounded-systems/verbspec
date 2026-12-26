@@ -464,6 +464,10 @@ export function toHelp(v: VerbSpec, bin = "prx"): string {
   return lines.join("\n");
 }
 
+// Words read as a boolean flag's value when they follow it as their own token.
+// Any other token after a boolean flag is the next argument, not a value.
+const BOOLEAN_WORD = /^(?:true|false|1|0|yes|no|on|off|y|n|enabled|disabled)$/i;
+
 /**
  * Parse argv into the verb's input, validated by its Zod schema. CLI-isms stay
  * here, not in the schemas: `--k v` / `--k=v` / boolean `--flag` and its
@@ -542,7 +546,11 @@ export function parseArgs<I extends ZodType>(
         setRaw(key, a.slice(eq + 1));
       } else {
         const next = argv[i + 1];
-        if (next === undefined || next.startsWith("--")) {
+        const endsHere =
+          next === undefined ||
+          next.startsWith("--") ||
+          (props[key]?.type === "boolean" && !BOOLEAN_WORD.test(next));
+        if (endsHere) {
           // A bare flag means `true` — right for a boolean, never right for an
           // enum, which has no valueless spelling. Left to fall through, the
           // `true` reaches Zod and comes back as "Invalid option: expected one
@@ -557,6 +565,13 @@ export function parseArgs<I extends ZodType>(
             throw new Error(
               `--${key} needs a value: one of ${renderMembers(members)}. ` +
                 `Write '--${key} ${one}' or '--${key}=${one}'. See --help.`,
+            );
+          }
+          // A list has no valueless spelling either. An empty list is written
+          // `--k=`, so a missing value is never read as one.
+          if (isArray(key)) {
+            throw new Error(
+              `--${key} needs a value. Write '--${key} <value>' or '--${key}=<value>'. See --help.`,
             );
           }
           setRaw(key, true);

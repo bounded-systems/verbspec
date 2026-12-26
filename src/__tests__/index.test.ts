@@ -46,6 +46,16 @@ describe("parseArgs array flags", () => {
     expect(allow(["--allow=a", "--allow=b,c"])).toEqual(["a", "b", "c"]);
   });
 
+  test("a bare array flag is a missing value, not an empty list", () => {
+    expect(() => allow(["--allow"])).toThrow(/--allow needs a value/);
+    expect(() => allow(["--allow", "a", "--allow"])).toThrow(/--allow needs a value/);
+    expect(() => allow(["--allow", "--name", "x"])).toThrow(/--allow needs a value/);
+  });
+
+  test("--k= is still the empty list", () => {
+    expect(allow(["--allow="])).toEqual([]);
+  });
+
   test("empty when the flag is absent (schema default)", () => {
     expect(allow([])).toEqual([]);
   });
@@ -399,6 +409,22 @@ describe("parseArgs boolean negation", () => {
 
   test("the unknown-flag message lists the negations among the valid flags", () => {
     expect(() => parseArgs(negVerb, ["--nope"])).toThrow(/--no-changedOnly/);
+  });
+
+  test("--<field> before a positional leaves the positional alone", () => {
+    expect(parseArgs(negPos, ["--loud", "alice"])).toEqual({ name: "alice", loud: true });
+    expect(parseArgs(negPos, ["alice", "--loud"])).toEqual({ name: "alice", loud: true });
+  });
+
+  test("an extra token after a boolean flag is an unexpected positional", () => {
+    expect(() => parseArgs(negVerb, ["--dryRun", "everything"])).toThrow(/unexpected positional/);
+  });
+
+  // The word is still handed to the schema, which decides: `--loud false` never
+  // turns into `loud: true` with a stray "false" beside it.
+  test("a boolean word after the flag is still its value", () => {
+    expect(() => parseArgs(negPos, ["alice", "--loud", "false"])).toThrow(/expected boolean/);
+    expect(() => parseArgs(negPos, ["alice", "--loud=false"])).toThrow(/expected boolean/);
   });
 
   test("a negation reaches the same field through dispatch", async () => {
