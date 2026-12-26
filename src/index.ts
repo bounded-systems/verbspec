@@ -551,6 +551,13 @@ export function parseArgs<I extends ZodType>(
                 `Write '--${key} ${one}' or '--${key}=${one}'. See --help.`,
             );
           }
+          // A list has no valueless spelling either. An empty list is written
+          // `--k=`, so a missing value is never read as one.
+          if (isArray(key)) {
+            throw new Error(
+              `--${key} needs a value. Write '--${key} <value>' or '--${key}=<value>'. See --help.`,
+            );
+          }
           setRaw(key, true);
         } else {
           setRaw(key, next);
